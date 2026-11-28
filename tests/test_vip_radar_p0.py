@@ -82,11 +82,19 @@ def _build_fake_vault(base: Path, *, now_ts: int) -> None:
         "wxid_chenming",
         [(1, now_ts - 60, 1, 1, "阿尔法报价麻烦今天确认一下，联系 13812345678 密钥 sk-abcdef1234567890", b"")],
     )
-    # 2. 周老师 sends a ZSTD-compressed book file XML (real WCDB format stored in TEXT column!)
-    from compression import zstd as _stdlib_zstd
+    # 2. 周老师 sends a book file XML (ZSTD-compressed when stdlib/zstandard available, else plain XML)
     book_xml = "<msg><appmsg><title>深度工作.epub</title><type>6</type></appmsg></msg>"
-    book_zstd = _stdlib_zstd.compress(book_xml.encode("utf-8"))
-    add_msgs("wxid_zhou", [(1, now_ts - 120, 49, 3, book_zstd, b"")])
+    book_payload: object = book_xml
+    try:
+        from compression import zstd as _stdlib_zstd  # Python 3.14+ (PEP 784)
+        book_payload = _stdlib_zstd.compress(book_xml.encode("utf-8"))
+    except Exception:
+        try:
+            import zstandard as _zstd  # Optional on Python 3.11-3.13
+            book_payload = _zstd.ZstdCompressor().compress(book_xml.encode("utf-8"))
+        except Exception:
+            book_payload = book_xml
+    add_msgs("wxid_zhou", [(1, now_ts - 120, 49, 3, book_payload, b"")])
     # 3. S内-供应链 group reports 502 error (should suggest AI)
     add_msgs(
         "10001@chatroom",
