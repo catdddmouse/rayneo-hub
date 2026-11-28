@@ -1,0 +1,51 @@
+{
+  "general_display_name": "General",
+  "core_hotwords": [
+    "文件传输助手",
+    "T3",
+    "待办汇总",
+    "下一条",
+    "确认发送",
+    "取消",
+    "跳过",
+    "发消息",
+    "派给T3",
+    "待拍板",
+    "看全文",
+    "退出"
+  ],
+  "asr_code_prefixes": [
+    {
+      "canonical": "PROJ",
+      "homophones": ["p\\s*r\\s*o\\s*j"]
+    }
+  ],
+  "external_sync": {
+    "grok_bus_repo": "",
+    "meeting_label": "meeting-todo",
+    "digest_latest_path": "",
+    "vault_decrypt_script": "",
+    "vault_python": "",
+    "internal_senders": ["我"]
+  },
+  "projects": [
+    {
+      "id": "my-backend",
+      "display_name": "Backend",
+      "path": "/path/to/your/backend-repo",
+      "base_branch": "main",
+      "keywords": ["my-backend", "backend", "api", "500"],
+      "voice_aliases": ["backend", "后端"],
+      "hotwords": ["Backend"]
+    },
+    {
+      "id": "my-app",
+      "display_name": "MobileApp",
+      "path": "/path/to/your/app-repo",
+      "base_branch": "main",
+      "keywords": ["my-app", "mobile", "ios", "android"],
+      "voice_aliases": ["mobile", "客户端"],
+      "hotwords": ["MobileApp"]
+    }
+  ]
+}

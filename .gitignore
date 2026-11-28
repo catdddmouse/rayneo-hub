@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+vendor/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+.env
+.venv/
+venv/
+dist/
+build/

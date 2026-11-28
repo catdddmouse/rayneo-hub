@@ -1,0 +1,78 @@
+{
+  "general_display_name": "General",
+  "core_hotwords": [
+    "文件传输助手",
+    "T3",
+    "待办汇总",
+    "下一条",
+    "确认发送",
+    "取消",
+    "跳过",
+    "发消息",
+    "派给T3",
+    "待拍板",
+    "看全文",
+    "退出"
+  ],
+  "asr_code_prefixes": [
+    {
+      "canonical": "PROJ",
+      "homophones": ["p\\s*r\\s*o\\s*j", "普罗杰", "破旧"]
+    }
+  ],
+  "external_sync": {
+    "grok_bus_repo": "example-org/meeting-bus",
+    "meeting_label": "meeting-todo",
+    "digest_latest_path": "",
+    "vault_decrypt_script": "",
+    "vault_python": "",
+    "internal_senders": ["我"]
+  },
+  "projects": [
+    {
+      "id": "alpha-api",
+      "display_name": "AlphaAPI",
+      "path": "/tmp/rayneohub-test-repos/alpha-api",
+      "base_branch": "develop",
+      "keywords": ["alpha-api", "alpha", "网关", "倍率", "供应商", "上游"],
+      "voice_aliases": ["alpha", "阿尔法"],
+      "hotwords": ["AlphaAPI"]
+    },
+    {
+      "id": "beta-client",
+      "display_name": "BetaClient",
+      "path": "/tmp/rayneohub-test-repos/beta-client",
+      "base_branch": "main",
+      "keywords": ["beta-client", "beta", "客户端"],
+      "voice_aliases": ["beta", "贝塔"],
+      "hotwords": ["BetaClient"]
+    },
+    {
+      "id": "gamma-web",
+      "display_name": "GammaWeb",
+      "path": "/tmp/rayneohub-test-repos/gamma-web",
+      "base_branch": "main",
+      "keywords": ["gamma-web", "gamma", "渲染"],
+      "voice_aliases": ["gamma", "伽马"],
+      "hotwords": ["GammaWeb"]
+    },
+    {
+      "id": "delta-app",
+      "display_name": "DeltaApp",
+      "path": "/tmp/rayneohub-test-repos/delta-app",
+      "base_branch": "main",
+      "keywords": ["delta-app", "delta", "短信", "官网"],
+      "voice_aliases": ["delta", "德尔塔"],
+      "hotwords": ["DeltaApp"]
+    },
+    {
+      "id": "rayneo-hub",
+      "display_name": "RayNeoHub",
+      "path": "/tmp/rayneohub-test-repos/rayneo-hub",
+      "base_branch": "main",
+      "keywords": ["rayneo-hub", "rayneo", "雷鸟", "眼镜"],
+      "voice_aliases": ["rayneo", "雷鸟"],
+      "hotwords": ["RayNeoHub", "林晨"]
+    }
+  ]
+}

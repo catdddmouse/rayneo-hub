@@ -1,0 +1,3 @@
+# Explicit WeChat target allowlist (one exact chat/group name per line).
+# Copy to ~/.config/rayneo-hub/wechat-allowlist.txt
+文件传输助手

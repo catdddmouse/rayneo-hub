@@ -1,0 +1,24 @@
+{
+  "max_items": 3,
+  "daily_passive_push_cap": 3,
+  "local_only_privacy": true,
+  "excluded_names": [],
+  "vips": [
+    {
+      "name": "Engineering Alerts",
+      "aliases": ["Ops Group", "Alert Group"],
+      "kind": "group",
+      "project": "my-backend",
+      "priority": 1,
+      "passive_push": true
+    },
+    {
+      "name": "Alex",
+      "aliases": ["Al"],
+      "kind": "dm",
+      "project": "general",
+      "priority": 2,
+      "passive_push": false
+    }
+  ]
+}

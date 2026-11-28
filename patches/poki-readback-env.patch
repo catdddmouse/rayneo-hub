@@ -1,0 +1,34 @@
+--- a/src/device.mjs
++++ b/src/device.mjs
+@@ -22,7 +22,9 @@ const usedSimulators = new Set();
+ const approvedTools = new Set(['install_app', 'uninstall_app', 'build_and_run', 'open_url', 'download_app_container', 'get_clipboard', 'set_clipboard']);
+ const platformTools = new Set(['start_simulator', 'shut_down_simulator', 'start_recording', 'stop_recording', 'set_appearance', 'set_accessibility', 'list_apps', 'launch_app', 'terminate_app', 'install_app', 'uninstall_app', 'open_settings', 'open_url', 'build_and_run', 'set_location', 'clear_location', 'get_clipboard', 'set_clipboard', 'list_crashes', 'get_crash', 'download_app_container']);
+ 
+-const settleMs = 600, readbackMs = 5000;
++const settleMs = 600;
++const _envReadback = process.env.POKI_MCP_READBACK_MS !== undefined ? Number(process.env.POKI_MCP_READBACK_MS) : 5000;
++const readbackMs = Number.isFinite(_envReadback) && _envReadback >= 0 ? _envReadback : 5000;
+ const reportsScreen = new Set(['tap', 'double_tap', 'long_press', 'tap_text', 'swipe', 'drag', 'scroll', 'pinch', 'type_text', 'fill', 'press_key', 'press_button', 'go_back', 'handle_alert', 'system_gesture']);
+ // These exist to act on a control, so the reply says when nothing was seen to change after one.
+ const touchesControl = new Set(['tap', 'double_tap', 'long_press', 'tap_text', 'go_back', 'handle_alert']);
+@@ -254,6 +256,7 @@ export class Devices {
+   // Reading the result back saves the caller a round trip to look. The action has already happened,
+   // so a failed read only loses the report; a stop request still surfaces as a stop.
+   async readback(before) {
++    if (readbackMs <= 0) return { screen_change_verified: false };
+     try {
+       const { signature, screen } = await deadline(readbackMs, () => readScreen(this));
+       const compared = before !== undefined && signature !== undefined;
+@@ -265,10 +268,12 @@ export class Devices {
+   }
+   // The action does not depend on this read, so a slow read only costs the comparison.
+   async readBefore(maxAge) {
++    if (readbackMs <= 0) return undefined;
+     try { return await deadline(readbackMs, () => this.structure(maxAge)); } catch { checkWork(); }
+   }
+   // A batch step reports only whether its touch changed the screen; the batch ends with the screen itself.
+   async changedSince(before) {
++    if (readbackMs <= 0) return {};
+     try {
+       const changed = await deadline(readbackMs, () => screenChanged(this, before));
+       return changed === undefined ? {} : { screen_change_verified: true, screen_changed: changed };

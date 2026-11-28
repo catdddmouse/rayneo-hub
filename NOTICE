@@ -1,0 +1,14 @@
+RayNeoHub
+Copyright 2026 RayNeoHub Contributors
+
+This product includes software developed by the RayNeoHub open-source community
+under the Apache License, Version 2.0.
+
+Non-Affiliation Notice:
+RayNeoHub is an independent, unofficial open-source community project.
+It is NOT affiliated with, endorsed by, or sponsored by RayNeo / TCL or any
+third-party messaging or AI platform referenced in adapter documentation.
+All third-party tools mentioned in ADAPTERS.md (such as Agent-VScreen,
+OpenRayneo, LovelyRayNeoio, Poki MCP, ntfy, T3 Code, and lark-cli) are
+separate projects with their own licenses and are NOT bundled in this
+repository.
