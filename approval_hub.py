@@ -93,9 +93,23 @@ HIGH_RISK_REPLY_KEYWORDS = (
 )
 
 
+GROK_DRAFT_MAX_CHARS = 160
+
+
+def _is_grok_sourced(row: dict[str, Any] | None) -> bool:
+    if not row:
+        return False
+    src = str(row.get("source") or "")
+    dk = str(row.get("dedupe_key") or "")
+    return src in ("grok_triage", "grok_fallback") or dk.startswith(("grok:", "grok_fallback:"))
+
+
 def requires_second_confirm(row: dict[str, Any]) -> bool:
     if row.get("action_type") != "wechat_reply":
         return False
+    # CC P0-3 + Codex R2: any Grok-sourced (or Grok-fallback) WeChat draft MUST undergo two-step confirmation
+    if _is_grok_sourced(row):
+        return True
     blob = f"{row.get('summary', '')} {row.get('draft_reply', '')}"
     return any(kw in blob for kw in HIGH_RISK_REPLY_KEYWORDS)
 
@@ -350,6 +364,7 @@ def format_glasses_digest(
     pending: list[dict[str, Any]],
     *,
     redacted: bool = False,
+    for_remote: bool = False,
 ) -> tuple[str, str]:
     shown = pending[:4]
     title = f"决策清单({len(shown)}条)"
@@ -358,7 +373,10 @@ def format_glasses_digest(
         lines.append(f"Swato 客户{meta.get('urgent_client_count', 0)} 供应{meta.get('urgent_supplier_count', 0)}")
     for row in shown:
         tag = "发" if row["action_type"] == "wechat_reply" else ("T3" if row["action_type"] == "t3_task" else "看")
-        if redacted:
+        # Codex P0-2 + R2 P1-3: NEVER emit Grok or Grok-fallback draft/summary text over public remote push channels!
+        if for_remote and _is_grok_sourced(row):
+            lines.append(f"#{row['id']}[Grok|{row.get('project', 'general')}] 待核对（请在Mac看板或眼镜确认）")
+        elif redacted:
             # P0-5 fix: NEVER leak raw WeChat snippet (summary) to third-party remote push unless PUSH_INCLUDE_DRAFT=1!
             lines.append(f"#{row['id']}[{tag}|{row.get('project', 'general')}] 待核对（点开看详情）")
         else:
@@ -378,13 +396,15 @@ def _glasses_is_online(client: OpenRayneoClient) -> tuple[bool, dict[str, Any]]:
 
 
 def _build_remote_actions_for_rows(rows: list[dict[str, Any]], env_file: Path) -> tuple[str, list[dict[str, Any]]]:
+    # Codex P0-2 + R2 P1-3: NEVER emit signed confirm/view URLs for Grok or Grok-fallback rows over public ntfy!
+    safe_rows = [r for r in rows if not _is_grok_sourced(r)]
     base = get_config("HUB_PUBLIC_BASE_URL", "", env_file)
     secret = get_config("HUB_API_TOKEN", "", env_file)
-    if not base or not secret or not rows:
+    if not base or not secret or not safe_rows:
         return "", []
     from hub_server import build_ntfy_actions_for_batch
 
-    return build_ntfy_actions_for_batch(base_url=base, secret=secret, rows=rows)
+    return build_ntfy_actions_for_batch(base_url=base, secret=secret, rows=safe_rows)
 
 
 def _notification_succeeded(resp: Any) -> bool:
@@ -591,9 +611,10 @@ def sync_to_glasses(
 
         notif_ok = False
         if push_notification and pushed_todos:
-            # P0-5 fix: if client is HubNotifier (which also pushes remotely), respect PUSH_INCLUDE_DRAFT redaction!
+            # P0-5 + Codex P0-2 fix: if client is HubNotifier (which also pushes remotely), respect PUSH_INCLUDE_DRAFT & Grok redaction!
+            has_remote = isinstance(client, HubNotifier) and client.has_remote_push
             redacted_direct = isinstance(client, HubNotifier) and get_config("PUSH_INCLUDE_DRAFT", "", env_file) != "1"
-            title, body = format_glasses_digest(meta, batch[:4], redacted=redacted_direct)
+            title, body = format_glasses_digest(meta, batch[:4], redacted=redacted_direct, for_remote=has_remote)
             notif_ok = _notification_succeeded(_safe_notify(client, title, body))
         return {
             "eligible_pending": len(pending),
@@ -636,7 +657,7 @@ def sync_to_glasses(
         }
 
     redacted = get_config("PUSH_INCLUDE_DRAFT", "", env_file) != "1"
-    title, body = format_glasses_digest(meta, batch, redacted=redacted)
+    title, body = format_glasses_digest(meta, batch, redacted=redacted, for_remote=True)
     click_url, actions = _build_remote_actions_for_rows(batch, env_file)
 
     notif = _safe_notify(
@@ -746,7 +767,8 @@ def _notify_job_terminal_outcome(
     if not claim_tok:
         return False
 
-    include_draft = get_config("PUSH_INCLUDE_DRAFT", "", env_file) == "1"
+    is_grok_item = _is_grok_sourced(row)
+    include_draft = (not is_grok_item) and (get_config("PUSH_INCLUDE_DRAFT", "", env_file) == "1")
     executor = str(job.get("executor") or "")
     target = str((row or {}).get("target_chat") or "")
     draft = str((row or {}).get("draft_reply") or "")
@@ -1123,6 +1145,10 @@ def _execute_confirm_step(
 
     # --- 2. wechat_reply ---
     if action == "wechat_reply":
+        # CC P0-3 + Codex R3: enforce 160-char HUD-preview cap BEFORE any state-mutating branch (incl. no-device / allowlist)!
+        if _is_grok_sourced(row) and clean_revised is not None and len(clean_revised) > GROK_DRAFT_MAX_CHARS:
+            return {"status": "draft_reply_too_long", "max_chars": GROK_DRAFT_MAX_CHARS}, row
+
         if not poki_device:
             staged = _safe_transition(
                 store, did, ("pending", "awaiting_second_confirm"), "approved", channel,
@@ -1163,10 +1189,19 @@ def _execute_confirm_step(
             # P1-10 fix: enqueue mobile Step-2 push atomically in the SAME TX as status -> awaiting_second_confirm!
             s2_payload: dict[str, Any] | None = None
             if channel.startswith("mobile") and isinstance(client, HubNotifier) and client.has_remote_push:
+                is_grok_item = _is_grok_sourced(row)
                 draft_preview = str(clean_revised if clean_revised is not None else row["draft_reply"])
                 s2_payload = {
-                    "title": f"{'⚠️高危二次确认' if is_high_risk else '请二次确认发'} #{did}",
-                    "body": draft_preview[:120] if include_draft_in_push else f"#{did} 已进入二次确认，点开核对全文后发出",
+                    "title": (
+                        f"Grok 待二次确认 #{did}"
+                        if is_grok_item
+                        else f"{'⚠️高危二次确认' if is_high_risk else '请二次确认发'} #{did}"
+                    ),
+                    "body": (
+                        f"#{did} 已进入二次确认，请在 Mac 看板或眼镜语音核对全文后确认"
+                        if is_grok_item
+                        else (draft_preview[:120] if include_draft_in_push else f"#{did} 已进入二次确认，点开核对全文后发出")
+                    ),
                     "urgent": True,
                 }
             armed = _safe_transition(
@@ -1379,10 +1414,16 @@ def deliver_pending_step2_pushes(
             cancelled.append(did)
             continue
         click_url, actions = _build_remote_actions_for_rows([cur_after], env_file)
-        # P0-5 fix: always render remote Step-2 body dynamically using CURRENT PUSH_INCLUDE_DRAFT setting (never ship stale plaintext!)
-        include_draft = get_config("PUSH_INCLUDE_DRAFT", "", env_file) == "1"
+        # P0-5 + Codex P0-2 + R2 P1-3 fix: for Grok/Grok-fallback, NEVER ship draft plaintext OR signed URLs over public ntfy!
+        is_grok_item = _is_grok_sourced(cur_after)
+        include_draft = (not is_grok_item) and (get_config("PUSH_INCLUDE_DRAFT", "", env_file) == "1")
         act_type = normalize_action_type(str(cur_after.get("action_type") or "review_only"))
-        if act_type == "wechat_reply":
+        if is_grok_item:
+            click_url = ""
+            actions = []
+            dyn_title = f"Grok 待二次确认 #{did}"
+            dyn_body = f"#{did} 已进入二次确认，请在 Mac 看板或眼镜语音核对全文后确认"
+        elif act_type == "wechat_reply":
             is_hr = requires_second_confirm(cur_after)
             dyn_title = f"{'⚠️高危二次确认' if is_hr else '请二次确认发'} #{did}"
             dyn_body = str(cur_after.get("draft_reply") or "")[:120] if include_draft else f"#{did} 已进入二次确认，点开核对全文后发出"
@@ -1572,7 +1613,8 @@ def reconcile_jobs(
                     store.release_job_callback_claim(jid, notify_key, claim_token=claim_tok)
                     continue
 
-                include_draft = get_config("PUSH_INCLUDE_DRAFT", "", env_file) == "1"
+                is_grok_item = _is_grok_sourced(row)
+                include_draft = (not is_grok_item) and (get_config("PUSH_INCLUDE_DRAFT", "", env_file) == "1")
                 redacted_remote = isinstance(notifier, HubNotifier) and not include_draft
                 if new_state == "done":
                     title = f"✓ T3完成 #{did} ({project})"
@@ -1617,7 +1659,7 @@ def reconcile_jobs(
                         job_id=jid,
                         job_version=cur_ver,
                     )
-                push_res = _safe_notify(notifier, title, body, urgent=urgent, click_url=link, tags=tags)
+                push_res = _safe_notify(notifier, title, body, urgent=urgent, click_url="" if is_grok_item else link, tags=tags)
                 hud_res: dict[str, Any] = {}
                 if openrayneo_client is not None and _glasses_is_online(openrayneo_client)[0]:
                     try:
@@ -1977,6 +2019,8 @@ def action_update_draft(
         row = store.get_decision(decision_id)
         if not row or row["status"] not in ("pending", "awaiting_second_confirm"):
             return {"action": "update-draft", "ok": False, "error": "not_editable"}
+        if _is_grok_sourced(row) and len(cleaned) > GROK_DRAFT_MAX_CHARS:
+            return {"action": "update-draft", "ok": False, "error": "draft_reply_too_long", "max_chars": GROK_DRAFT_MAX_CHARS}
         cur_rev = int(row.get("revision") or 1)
         if expected_revision is not None and cur_rev != int(expected_revision):
             return {"action": "update-draft", "ok": False, "error": "stale_revision", "current_revision": cur_rev}
@@ -2155,7 +2199,7 @@ def action_confirm(
         revised_draft=revised_draft,
         enqueue_execution=enqueue_execution,
     )
-    if dispatch.get("status") in ("stale_revision", "stale_state", "conflict_retry", "duplicate_event", "empty_draft"):
+    if dispatch.get("status") in ("stale_revision", "stale_state", "conflict_retry", "duplicate_event", "empty_draft", "draft_reply_too_long"):
         return {"action": "confirm", "status": dispatch["status"], "decision_id": did}
 
     final_row = tx_row or row
@@ -3747,6 +3791,16 @@ def main(argv: list[str] | None = None) -> int:
                             print(json.dumps({"sync_external": ext_res}, ensure_ascii=False), flush=True)
                     except Exception as exc:
                         print(json.dumps({"sync_external_error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+                if get_config("GROK_BUS_ENABLED", "", args.env_file).strip() == "1":
+                    try:
+                        from grok_bus import run_grok_bus_tick
+                        gb_res = run_grok_bus_tick(bg_store, env_file=args.env_file)
+                        fl = gb_res.get("flush") or {}
+                        sw = gb_res.get("sweep") or {}
+                        if fl.get("sent") or fl.get("failed_fallback") or sw.get("expired"):
+                            print(json.dumps({"grok_bus": gb_res}, ensure_ascii=False), flush=True)
+                    except Exception as exc:
+                        print(json.dumps({"grok_bus_error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
 
             stop_bg = threading.Event()
             bg_thread: threading.Thread | None = None

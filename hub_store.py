@@ -172,6 +172,40 @@ class HubStore:
                 detail TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS grok_dispatches (
+                event_id TEXT PRIMARY KEY,
+                chat_key TEXT NOT NULL,
+                chat_alias TEXT NOT NULL,
+                target_chat TEXT NOT NULL,
+                project TEXT NOT NULL DEFAULT 'general',
+                source TEXT NOT NULL DEFAULT 'wechat_watch',
+                fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'buffering',
+                first_seen_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL,
+                sent_at INTEGER NOT NULL DEFAULT 0,
+                lease_until INTEGER NOT NULL DEFAULT 0,
+                expires_at INTEGER NOT NULL DEFAULT 0,
+                decided_at INTEGER NOT NULL DEFAULT 0,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                decision_json TEXT NOT NULL DEFAULT '',
+                decision_id INTEGER NOT NULL DEFAULT 0,
+                error_text TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_grok_dispatches_status ON grok_dispatches(status, last_seen_at);
+            CREATE INDEX IF NOT EXISTS idx_grok_dispatches_chat ON grok_dispatches(chat_key, status);
+            CREATE TABLE IF NOT EXISTS grok_seen_fingerprints (
+                chat_key TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_key, fingerprint)
+            );
+            CREATE TABLE IF NOT EXISTS grok_nonces (
+                nonce TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
+            );
             """
         )
         # P1-10 fix: execute PRAGMA table_info + ALTER TABLE migrations inside ONE BEGIN IMMEDIATE TX so two processes upgrading an older hub.db never race!
@@ -212,6 +246,40 @@ class HubStore:
             for col, ddl in s2_migrations.items():
                 if col not in s2_cols:
                     self.conn.execute(ddl)
+
+            gd_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(grok_dispatches)").fetchall()}
+            gd_migrations = {
+                "lease_until": "ALTER TABLE grok_dispatches ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0",
+                "expires_at": "ALTER TABLE grok_dispatches ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0",
+            }
+            for col, ddl in gd_migrations.items():
+                if col not in gd_cols:
+                    self.conn.execute(ddl)
+
+            # Backfill legacy grok_dispatches leases, deadlines, and seen fingerprints idempotently (Codex R2 P1-3/P1-4)
+            self.conn.execute(
+                """
+                UPDATE grok_dispatches
+                SET lease_until = CASE WHEN sent_at > 0 THEN sent_at + 30 ELSE last_seen_at + 30 END,
+                    expires_at = CASE WHEN expires_at > 0 THEN expires_at WHEN sent_at > 0 THEN sent_at + 180 ELSE last_seen_at + 180 END
+                WHERE status = 'sending' AND lease_until = 0
+                """
+            )
+            self.conn.execute(
+                """
+                UPDATE grok_dispatches
+                SET expires_at = CASE WHEN sent_at > 0 THEN sent_at + 180 ELSE last_seen_at + 180 END
+                WHERE status = 'sent' AND expires_at = 0
+                """
+            )
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO grok_seen_fingerprints(chat_key, fingerprint, event_id, created_at)
+                SELECT chat_key, fingerprint, event_id, first_seen_at
+                FROM grok_dispatches
+                WHERE fingerprint != ''
+                """
+            )
 
             self.conn.execute(
                 "UPDATE decisions SET action_type = 't3_task' WHERE action_type = 'cindy_task' AND status IN ('pending', 'awaiting_second_confirm')"
@@ -479,6 +547,78 @@ class HubStore:
                 continue
         return False
 
+    def _upsert_items_in_tx(
+        self,
+        items: list[DecisionItem],
+        *,
+        now: str,
+        flag_approved_sibling_verify: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Insert or source-revision-update DecisionItems inside an already-open BEGIN IMMEDIATE TX."""
+        inserted: list[dict[str, Any]] = []
+        approved_rec_cache: dict[str, bool] = {}
+        for it in items:
+            action_type = normalize_action_type(it.action_type)
+            src_ref_json = json.dumps(it.source_ref, ensure_ascii=False) if it.source_ref else ""
+            exists = self.conn.execute(
+                "SELECT id, status, revision, source_ref FROM decisions WHERE dedupe_key = ?", (it.dedupe_key,)
+            ).fetchone()
+            if exists:
+                if exists["status"] in ("pending", "awaiting_second_confirm") and it.source_ref:
+                    try:
+                        old_ref = json.loads(exists["source_ref"]) if exists["source_ref"] else {}
+                    except json.JSONDecodeError:
+                        old_ref = {}
+                    old_src_rev = int(old_ref.get("source_revision") or 0)
+                    new_src_rev = int(it.source_ref.get("source_revision") or 0)
+                    if new_src_rev > old_src_rev:
+                        cur = self.conn.execute(
+                            """
+                            UPDATE decisions
+                            SET summary = ?, draft_reply = ?, project = ?, action_type = ?,
+                                status = 'pending', glasses_confirm_todo_id = NULL,
+                                revision = revision + 1, source_ref = ?, updated_at = ?
+                            WHERE id = ? AND status IN ('pending', 'awaiting_second_confirm') AND revision = ?
+                            """,
+                            (
+                                it.summary, it.draft_reply, it.project, action_type, src_ref_json, now,
+                                int(exists["id"]), int(exists["revision"]),
+                            ),
+                        )
+                        if cur.rowcount == 1:
+                            refreshed = self.get_decision(int(exists["id"]))
+                            if refreshed:
+                                inserted.append(refreshed)
+                continue
+            init_status = "archived_l0" if it.tier == "L0" else "pending"
+            item_risk = it.risk
+            exec_note = ""
+            if flag_approved_sibling_verify and it.source_ref and it.source_ref.get("record_id"):
+                rec_id = str(it.source_ref["record_id"])
+                if rec_id not in approved_rec_cache:
+                    approved_rec_cache[rec_id] = self._record_has_approved_decision(rec_id)
+                if approved_rec_cache[rec_id]:
+                    item_risk = "high"
+                    exec_note = "record_revised_after_approval_verify"
+            cur = self.conn.execute(
+                """
+                INSERT INTO decisions(
+                    dedupe_key, source, project, action_type, target_chat,
+                    summary, draft_reply, priority, tier, risk, status, revision,
+                    execution_note, source_ref, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                """,
+                (
+                    it.dedupe_key, it.source, it.project, action_type, it.target_chat,
+                    it.summary, it.draft_reply, it.priority, it.tier, item_risk, init_status,
+                    exec_note, src_ref_json, now, now,
+                ),
+            )
+            row = self.get_decision(int(cur.lastrowid))
+            if row:
+                inserted.append(row)
+        return inserted
+
     def upsert_items(
         self,
         items: list[DecisionItem],
@@ -489,75 +629,496 @@ class HubStore:
         flag_approved_sibling_verify: bool = False,
     ) -> list[dict[str, Any]]:
         now = datetime.now().isoformat(timespec="seconds")
-        inserted: list[dict[str, Any]] = []
         with self._tx():
             if not self._claim_voice_in_tx(voice_event_key, now, voice_cursor=voice_cursor):
                 return []
-            approved_rec_cache: dict[str, bool] = {}
-            for it in items:
-                action_type = normalize_action_type(it.action_type)
-                src_ref_json = json.dumps(it.source_ref, ensure_ascii=False) if it.source_ref else ""
-                exists = self.conn.execute(
-                    "SELECT id, status, revision, source_ref FROM decisions WHERE dedupe_key = ?", (it.dedupe_key,)
-                ).fetchone()
-                if exists:
-                    if exists["status"] in ("pending", "awaiting_second_confirm") and it.source_ref:
-                        try:
-                            old_ref = json.loads(exists["source_ref"]) if exists["source_ref"] else {}
-                        except json.JSONDecodeError:
-                            old_ref = {}
-                        old_src_rev = int(old_ref.get("source_revision") or 0)
-                        new_src_rev = int(it.source_ref.get("source_revision") or 0)
-                        if new_src_rev > old_src_rev:
-                            cur = self.conn.execute(
-                                """
-                                UPDATE decisions
-                                SET summary = ?, draft_reply = ?, project = ?, action_type = ?,
-                                    status = 'pending', glasses_confirm_todo_id = NULL,
-                                    revision = revision + 1, source_ref = ?, updated_at = ?
-                                WHERE id = ? AND status IN ('pending', 'awaiting_second_confirm') AND revision = ?
-                                """,
-                                (
-                                    it.summary, it.draft_reply, it.project, action_type, src_ref_json, now,
-                                    int(exists["id"]), int(exists["revision"]),
-                                ),
-                            )
-                            if cur.rowcount == 1:
-                                refreshed = self.get_decision(int(exists["id"]))
-                                if refreshed:
-                                    inserted.append(refreshed)
-                    continue
-                init_status = "archived_l0" if it.tier == "L0" else "pending"
-                item_risk = it.risk
-                exec_note = ""
-                if flag_approved_sibling_verify and it.source_ref and it.source_ref.get("record_id"):
-                    rec_id = str(it.source_ref["record_id"])
-                    if rec_id not in approved_rec_cache:
-                        approved_rec_cache[rec_id] = self._record_has_approved_decision(rec_id)
-                    if approved_rec_cache[rec_id]:
-                        item_risk = "high"
-                        exec_note = "record_revised_after_approval_verify"
-                cur = self.conn.execute(
-                    """
-                    INSERT INTO decisions(
-                        dedupe_key, source, project, action_type, target_chat,
-                        summary, draft_reply, priority, tier, risk, status, revision,
-                        execution_note, source_ref, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-                    """,
-                    (
-                        it.dedupe_key, it.source, it.project, action_type, it.target_chat,
-                        it.summary, it.draft_reply, it.priority, it.tier, item_risk, init_status,
-                        exec_note, src_ref_json, now, now,
-                    ),
-                )
-                row = self.get_decision(int(cur.lastrowid))
-                if row:
-                    inserted.append(row)
+            inserted = self._upsert_items_in_tx(
+                items,
+                now=now,
+                flag_approved_sibling_verify=flag_approved_sibling_verify,
+            )
             if bind_voice_focus and inserted:
                 self.set_kv("focused_decision_id", str(inserted[0]["id"]))
                 self.set_voice_preview_binding(inserted[0])
         return inserted
+
+    # ==================== Grok Fast-Bus Persistent State Machine ====================
+
+    def buffer_grok_event(
+        self,
+        *,
+        chat_key: str,
+        chat_alias: str,
+        target_chat: str,
+        project: str,
+        source: str,
+        fingerprint: str,
+        snippets: list[str],
+        minutes_waiting: int = 0,
+        now_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist or coalesce an outbound chat burst inside SQLite with permanent snapshot fingerprint dedup."""
+        now_i = int(now_ts if now_ts is not None else time.time())
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        clean_snips = [str(s).strip() for s in snippets if str(s).strip()][-4:]
+        with self._tx():
+            # Permanent per-snapshot dedup prevents failed/superseded/coalesced snapshots from regenerating!
+            seen = self.conn.execute(
+                "SELECT event_id FROM grok_seen_fingerprints WHERE chat_key = ? AND fingerprint = ? LIMIT 1",
+                (chat_key, fingerprint),
+            ).fetchone()
+            if seen:
+                ev_row = self.conn.execute(
+                    "SELECT status FROM grok_dispatches WHERE event_id = ?",
+                    (str(seen["event_id"]),),
+                ).fetchone()
+                return {
+                    "action": "duplicate",
+                    "event_id": str(seen["event_id"]),
+                    "status": str(ev_row["status"]) if ev_row else "seen",
+                }
+
+            existing_buf = self.conn.execute(
+                """
+                SELECT * FROM grok_dispatches
+                WHERE chat_key = ? AND status = 'buffering'
+                ORDER BY first_seen_at DESC LIMIT 1
+                """,
+                (chat_key,),
+            ).fetchone()
+            if existing_buf:
+                eid = str(existing_buf["event_id"])
+                try:
+                    prev_payload = json.loads(str(existing_buf["payload_json"] or "{}"))
+                except json.JSONDecodeError:
+                    prev_payload = {}
+                prev_snips = list(prev_payload.get("snippets") or [])
+                merged_snips = list(prev_snips)
+                for sn in clean_snips:
+                    if sn not in merged_snips:
+                        merged_snips.append(sn)
+                merged_snips = merged_snips[-4:]
+                payload = {
+                    "snippets": merged_snips,
+                    "minutes_waiting": max(int(prev_payload.get("minutes_waiting") or 0), int(minutes_waiting)),
+                }
+                self.conn.execute(
+                    """
+                    UPDATE grok_dispatches
+                    SET target_chat = ?, project = ?, fingerprint = ?,
+                        last_seen_at = ?, payload_json = ?, updated_at = ?
+                    WHERE event_id = ? AND status = 'buffering'
+                    """,
+                    (
+                        target_chat,
+                        project,
+                        fingerprint,
+                        now_i,
+                        json.dumps(payload, ensure_ascii=False),
+                        now_iso,
+                        eid,
+                    ),
+                )
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO grok_seen_fingerprints(chat_key, fingerprint, event_id, created_at) VALUES(?, ?, ?, ?)",
+                    (chat_key, fingerprint, eid, now_i),
+                )
+                return {"action": "coalesced", "event_id": eid, "status": "buffering"}
+
+            event_id = f"evt_{secrets.token_hex(8)}"
+            payload = {"snippets": clean_snips, "minutes_waiting": int(minutes_waiting)}
+            self.conn.execute(
+                """
+                INSERT INTO grok_dispatches(
+                    event_id, chat_key, chat_alias, target_chat, project, source, fingerprint,
+                    status, first_seen_at, last_seen_at, payload_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'buffering', ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    chat_key,
+                    chat_alias,
+                    target_chat,
+                    project,
+                    source,
+                    fingerprint,
+                    now_i,
+                    now_i,
+                    json.dumps(payload, ensure_ascii=False),
+                    now_iso,
+                ),
+            )
+            self.conn.execute(
+                "INSERT INTO grok_seen_fingerprints(chat_key, fingerprint, event_id, created_at) VALUES(?, ?, ?, ?)",
+                (chat_key, fingerprint, event_id, now_i),
+            )
+            return {"action": "buffered", "event_id": event_id, "status": "buffering"}
+
+    def claim_due_grok_events(
+        self,
+        *,
+        debounce_s: int = 60,
+        max_wait_s: int = 120,
+        timeout_s: int = 180,
+        lease_s: int = 30,
+        limit: int = 10,
+        now_ts: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Atomically claim due events with lease+deadline, superseding any older in-flight sending/sent per chat."""
+        claimed: list[dict[str, Any]] = []
+        with self._tx():
+            # Capture timestamp AFTER acquiring BEGIN IMMEDIATE lock so expired-vs-superseded checks are strictly serialized!
+            now_i = int(now_ts if now_ts is not None else time.time())
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            lease_until = now_i + max(10, int(lease_s))
+            expires_at = now_i + max(30, int(timeout_s))
+            rows = self.conn.execute(
+                """
+                SELECT * FROM grok_dispatches
+                WHERE status = 'buffering'
+                  AND ((? - last_seen_at) >= ? OR (? - first_seen_at) >= ?)
+                ORDER BY first_seen_at ASC
+                LIMIT ?
+                """,
+                (now_i, max(0, int(debounce_s)), now_i, max(0, int(max_wait_s)), max(1, int(limit))),
+            ).fetchall()
+            for r in rows:
+                eid = str(r["event_id"])
+                ckey = str(r["chat_key"])
+                # Recover any already-expired in-flight rows for this chat into local fallback BEFORE superseding active ones!
+                expired_prev = self.conn.execute(
+                    """
+                    SELECT * FROM grok_dispatches
+                    WHERE chat_key = ? AND event_id != ?
+                      AND (
+                        (status = 'sent' AND ((expires_at > 0 AND expires_at <= ?) OR (expires_at = 0 AND sent_at > 0 AND sent_at <= ?)))
+                        OR (status = 'sending' AND lease_until > 0 AND lease_until <= ?)
+                      )
+                    """,
+                    (ckey, eid, now_i, now_i - max(30, int(timeout_s)), now_i),
+                ).fetchall()
+                for er in expired_prev:
+                    ed = dict(er)
+                    eeid = str(ed["event_id"])
+                    reason = "sending_lease_expired_fallback" if str(ed["status"]) == "sending" else "grok_timeout_fallback"
+                    ecur = self.conn.execute(
+                        """
+                        UPDATE grok_dispatches
+                        SET status = 'fallback', lease_until = 0, error_text = ?, updated_at = ?
+                        WHERE event_id = ? AND status IN ('sending', 'sent')
+                        """,
+                        (reason, now_iso, eeid),
+                    )
+                    if ecur.rowcount == 1:
+                        fb_item = self._build_fallback_decision_item(ed, reason)
+                        fb_ins = self._upsert_items_in_tx([fb_item], now=now_iso)
+                        fb_did = int(fb_ins[0]["id"]) if fb_ins else 0
+                        if fb_did > 0:
+                            self.conn.execute(
+                                "UPDATE grok_dispatches SET decision_id = ?, updated_at = ? WHERE event_id = ?",
+                                (fb_did, now_iso, eeid),
+                            )
+
+                # Strictly ONE active dispatch per chat_key: supersede remaining non-expired sending/sent rows
+                self.conn.execute(
+                    """
+                    UPDATE grok_dispatches
+                    SET status = 'superseded', lease_until = 0, updated_at = ?
+                    WHERE chat_key = ? AND status IN ('sending', 'sent') AND event_id != ?
+                    """,
+                    (now_iso, ckey, eid),
+                )
+                cur = self.conn.execute(
+                    """
+                    UPDATE grok_dispatches
+                    SET status = 'sending', sent_at = ?, lease_until = ?, expires_at = ?, updated_at = ?
+                    WHERE event_id = ? AND status = 'buffering'
+                    """,
+                    (now_i, lease_until, expires_at, now_iso, eid),
+                )
+                if cur.rowcount == 1:
+                    d = dict(r)
+                    d["status"] = "sending"
+                    d["sent_at"] = now_i
+                    d["lease_until"] = lease_until
+                    d["expires_at"] = expires_at
+                    claimed.append(d)
+        return claimed
+
+    def mark_grok_dispatch_sent(self, event_id: str, *, timeout_s: int = 180, now_ts: int | None = None) -> bool:
+        with self._tx():
+            now_i = int(now_ts if now_ts is not None else time.time())
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            expires_at = now_i + max(30, int(timeout_s))
+            # Only transitions if still `sending` (fast callback may already have moved it to `decided`)
+            cur = self.conn.execute(
+                """
+                UPDATE grok_dispatches
+                SET status = 'sent', sent_at = ?, lease_until = 0, expires_at = ?, updated_at = ?
+                WHERE event_id = ? AND status = 'sending'
+                """,
+                (now_i, expires_at, now_iso, event_id),
+            )
+            return cur.rowcount == 1
+
+    def mark_grok_dispatch_revoked(self, event_id: str, reason: str = "egress_revoked") -> bool:
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self._tx():
+            cur = self.conn.execute(
+                """
+                UPDATE grok_dispatches
+                SET status = 'revoked', lease_until = 0, error_text = ?, updated_at = ?
+                WHERE event_id = ? AND status IN ('buffering', 'sending')
+                """,
+                (str(reason)[:200], now_iso, event_id),
+            )
+            return cur.rowcount == 1
+
+    def _build_fallback_decision_item(self, row: dict[str, Any], reason: str) -> DecisionItem:
+        try:
+            p = json.loads(str(row.get("payload_json") or "{}"))
+        except json.JSONDecodeError:
+            p = {}
+        snips = [str(s) for s in (p.get("snippets") or []) if str(s).strip()]
+        last_txt = snips[-1] if snips else "有新消息待处理"
+        target = str(row["target_chat"])
+        eid = str(row["event_id"])
+        return DecisionItem(
+            dedupe_key=f"grok_fallback:{eid}",
+            source="grok_fallback",
+            project=str(row.get("project") or "general"),
+            action_type="wechat_reply",
+            target_chat=target,
+            summary=(last_txt[:35] + "…" if len(last_txt) > 36 else last_txt) or f"{target}待复核",
+            draft_reply="收到，这边核查确认后尽快回复您。",
+            priority=2,
+            tier="L1",
+            risk="high",
+            reasons=[reason[:120]],
+            context_snippets=snips,
+            source_ref={"grok_event_id": eid, "origin_source": str(row.get("source") or "wechat_watch"), "fallback_reason": reason[:120]},
+        )
+
+    def atomic_fallback_grok_dispatch(
+        self,
+        event_id: str,
+        *,
+        reason: str,
+        now_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Atomically transition a `sending`/`sent` dispatch to `fallback` AND create its local L1 DecisionItem."""
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self._tx():
+            row = self.conn.execute(
+                "SELECT * FROM grok_dispatches WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+            if not row or str(row["status"]) not in ("sending", "sent"):
+                return {"ok": False, "decision_id": 0}
+            cur = self.conn.execute(
+                """
+                UPDATE grok_dispatches
+                SET status = 'fallback', lease_until = 0, error_text = ?, updated_at = ?
+                WHERE event_id = ? AND status IN ('sending', 'sent')
+                """,
+                (str(reason)[:300], now_iso, event_id),
+            )
+            if cur.rowcount != 1:
+                return {"ok": False, "decision_id": 0}
+            item = self._build_fallback_decision_item(dict(row), reason)
+            inserted = self._upsert_items_in_tx([item], now=now_iso)
+            did = int(inserted[0]["id"]) if inserted else 0
+            if did > 0:
+                self.conn.execute(
+                    "UPDATE grok_dispatches SET decision_id = ?, updated_at = ? WHERE event_id = ?",
+                    (did, now_iso, event_id),
+                )
+            return {"ok": True, "event_id": event_id, "decision_id": did}
+
+    def atomic_sweep_expired_grok_dispatches(
+        self,
+        *,
+        timeout_s: int = 180,
+        now_ts: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Atomically recover BOTH timed-out `sent` rows AND crashed `sending` leases -> `fallback` + local DecisionItem."""
+        recovered: list[dict[str, Any]] = []
+        with self._tx():
+            now_i = int(now_ts if now_ts is not None else time.time())
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            sent_cutoff = now_i - max(10, int(timeout_s))
+            rows = self.conn.execute(
+                """
+                SELECT * FROM grok_dispatches
+                WHERE (status = 'sent' AND ((expires_at > 0 AND expires_at <= ?) OR (expires_at = 0 AND sent_at > 0 AND sent_at <= ?)))
+                   OR (status = 'sending' AND lease_until > 0 AND lease_until <= ?)
+                ORDER BY sent_at ASC
+                """,
+                (now_i, sent_cutoff, now_i),
+            ).fetchall()
+            for r in rows:
+                d = dict(r)
+                eid = str(d["event_id"])
+                reason = "sending_lease_expired_fallback" if str(d["status"]) == "sending" else "grok_timeout_fallback"
+                cur = self.conn.execute(
+                    """
+                    UPDATE grok_dispatches
+                    SET status = 'fallback', lease_until = 0, error_text = ?, updated_at = ?
+                    WHERE event_id = ? AND status IN ('sending', 'sent')
+                    """,
+                    (reason, now_iso, eid),
+                )
+                if cur.rowcount != 1:
+                    continue
+                item = self._build_fallback_decision_item(d, reason)
+                inserted = self._upsert_items_in_tx([item], now=now_iso)
+                did = int(inserted[0]["id"]) if inserted else 0
+                if did > 0:
+                    self.conn.execute(
+                        "UPDATE grok_dispatches SET decision_id = ?, updated_at = ? WHERE event_id = ?",
+                        (did, now_iso, eid),
+                    )
+                recovered.append({"event_id": eid, "reason": reason, "decision_id": did})
+        return recovered
+
+    def atomic_apply_grok_decision(
+        self,
+        *,
+        event_id: str,
+        nonce: str,
+        track: str,
+        summary: str,
+        draft_reply: str,
+        reason: str = "",
+        facts_found: list[str] | None = None,
+        decision_raw_json: str = "{}",
+        now_ts: int | None = None,
+        nonce_ttl_s: int = 600,
+    ) -> dict[str, Any]:
+        """Single BEGIN IMMEDIATE TX: event/status/deadline check -> nonce claim -> decided -> pinned L1 upsert.
+
+        MVP strictly allows only `SILENT_ARCHIVE` and `QUEUE_DRAFT` (returns zero local `target_chat` to caller).
+        """
+        if track not in ("SILENT_ARCHIVE", "QUEUE_DRAFT"):
+            return {"ok": False, "error": "invalid_track", "http_code": 400}
+
+        facts = [str(f).strip()[:100] for f in (facts_found or []) if str(f).strip()][:3]
+
+        with self._tx():
+            # Capture timestamp AFTER acquiring BEGIN IMMEDIATE lock so boundary checks are strictly serialized!
+            now_i = int(now_ts if now_ts is not None else time.time())
+            now_iso = datetime.now().isoformat(timespec="seconds")
+
+            # 1. Read-only nonce replay check (ignore expired nonces; do NOT write/delete on failed paths!)
+            used_nonce = self.conn.execute(
+                "SELECT 1 FROM grok_nonces WHERE nonce = ? AND expires_at > ?",
+                (nonce, now_i),
+            ).fetchone()
+            if used_nonce:
+                return {"ok": False, "error": "replay_nonce", "http_code": 409}
+
+            # 2. Validate dispatch exists, is active (`sending` or `sent`), and has NOT reached deadline!
+            row = self.conn.execute(
+                "SELECT * FROM grok_dispatches WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+            if not row:
+                return {"ok": False, "error": "unknown_event", "http_code": 404}
+            status = str(row["status"])
+            if status not in ("sending", "sent"):
+                return {
+                    "ok": False,
+                    "error": "already_terminal",
+                    "current_status": status,
+                    "http_code": 409,
+                }
+            lease_until = int(row["lease_until"] or 0)
+            if status == "sending" and lease_until > 0 and now_i >= lease_until:
+                return {"ok": False, "error": "event_expired", "http_code": 409}
+            exp_at = int(row["expires_at"] or 0)
+            sent_at = int(row["sent_at"] or 0)
+            eff_exp = exp_at if exp_at > 0 else (sent_at + 180 if sent_at > 0 else 0)
+            if eff_exp > 0 and now_i >= eff_exp:
+                return {"ok": False, "error": "event_expired", "http_code": 409}
+
+            # 3. Valid transition confirmed -> prune expired nonces, claim nonce, and move dispatch -> `decided` atomically
+            self.conn.execute("DELETE FROM grok_nonces WHERE expires_at <= ?", (now_i,))
+            self.conn.execute(
+                "INSERT INTO grok_nonces(nonce, expires_at) VALUES(?, ?)",
+                (nonce, now_i + max(60, int(nonce_ttl_s))),
+            )
+            cur = self.conn.execute(
+                """
+                UPDATE grok_dispatches
+                SET status = 'decided', lease_until = 0, decided_at = ?, decision_json = ?, updated_at = ?
+                WHERE event_id = ? AND status IN ('sending', 'sent')
+                """,
+                (now_i, decision_raw_json[:8192], now_iso, event_id),
+            )
+            if cur.rowcount != 1:
+                raise _TxAbort("already_terminal")
+
+            if track == "SILENT_ARCHIVE":
+                return {
+                    "ok": True,
+                    "http_code": 200,
+                    "event_id": event_id,
+                    "track": "SILENT_ARCHIVE",
+                    "effective_tier": "L0",
+                    "decision_id": 0,
+                }
+
+            pinned_target = str(row["target_chat"])
+            project = str(row["project"] or "general")
+            item = DecisionItem(
+                dedupe_key=f"grok:{event_id}",
+                source="grok_triage",
+                project=project,
+                action_type="wechat_reply",  # CC P0-3: fixed; Grok cannot pick arbitrary executors
+                target_chat=pinned_target,   # CC P0-3: strictly pinned from local dispatch record
+                summary=(summary.strip() or f"{pinned_target}新消息")[:36],
+                draft_reply=draft_reply.strip()[:160],  # Codex P0-3: <=160 chars so 100% fits glasses HUD preview!
+                priority=2,
+                tier="L1",
+                risk="high",                 # CC P0-3: forced high -> mandatory two-step human confirmation
+                reasons=[reason[:160]] if reason else [],
+                source_ref={
+                    "grok_event_id": event_id,
+                    "track": track,
+                    "reason": reason[:160],
+                    "facts_found": facts,
+                },
+            )
+            inserted = self._upsert_items_in_tx([item], now=now_iso)
+            did = int(inserted[0]["id"]) if inserted else 0
+            if did > 0:
+                self.conn.execute(
+                    "UPDATE grok_dispatches SET decision_id = ?, updated_at = ? WHERE event_id = ?",
+                    (did, now_iso, event_id),
+                )
+            # Codex P1-5: NEVER echo local `target_chat` or full decision row back to remote Grok caller!
+            return {
+                "ok": True,
+                "http_code": 200,
+                "event_id": event_id,
+                "track": track,
+                "effective_tier": "L1",
+                "decision_id": did,
+            }
+
+    def get_grok_dispatch(self, event_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM grok_dispatches WHERE event_id = ?",
+            (event_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_recent_grok_dispatches(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM grok_dispatches ORDER BY last_seen_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def sync_record_revision(
         self,

@@ -123,6 +123,12 @@ def redact_local(text: str, max_len: int = 80) -> str:
     return s
 
 
+def chat_alias(chat_key: str, *, salt: str = "") -> str:
+    """Return a stable opaque alias (`chat_<10hex>`) so raw WeChat names/groups never leave this Mac."""
+    raw = f"{salt}|{str(chat_key or '').strip()}".encode("utf-8")
+    return "chat_" + hashlib.sha256(raw).hexdigest()[:10]
+
+
 def load_vip_radar_config(path: Path = DEFAULT_VIP_RADAR_FILE) -> dict[str, Any]:
     if not path.exists():
         return json.loads(json.dumps(DEFAULT_VIP_CONFIG, ensure_ascii=False))

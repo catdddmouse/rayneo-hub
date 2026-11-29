@@ -20,6 +20,7 @@ import json
 import os
 import secrets
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -38,6 +39,16 @@ from approval_hub import (
     ingest_lifelog_text,
 )
 from hub_config import get_known_projects
+from grok_bus import (
+    BoundedThreadingHTTPServer,
+    DEFAULT_AUTH_RATE_LIMIT_PER_MIN,
+    DEFAULT_READ_TIMEOUT_S,
+    DEFAULT_UNAUTH_RATE_LIMIT_PER_MIN,
+    HeaderDeadlineHTTPRequestHandler,
+    SlidingWindowRateLimiter,
+    read_and_handle_grok_http_post,
+    resolve_grok_webhook_config,
+)
 from hub_logging import log_event
 from notifier import HubNotifier
 from openrayneo_client import DEFAULT_ENV_FILE, get_config
@@ -517,8 +528,26 @@ def create_hub_server(
     target_resolver: Any = None,
     intent_resolver: Any = None,
     upstream_chat_proxy: Any = None,
+    grok_callback_secret: str | None = None,
+    grok_webhook_key: str | None = None,
+    grok_unauth_rate_limit_per_min: int = DEFAULT_UNAUTH_RATE_LIMIT_PER_MIN,
+    grok_rate_limit_per_min: int = DEFAULT_AUTH_RATE_LIMIT_PER_MIN,
+    grok_read_timeout_s: float = DEFAULT_READ_TIMEOUT_S,
+    grok_max_concurrent_reads: int = 16,
+    max_workers: int = 32,
+    header_timeout_s: float = 5.0,
 ) -> http.server.ThreadingHTTPServer:
     secret = api_token if api_token is not None else ensure_hub_api_token(env_file)
+    grok_secret = (
+        grok_callback_secret
+        if grok_callback_secret is not None
+        else get_config("GROK_CALLBACK_SECRET", "", env_file).strip()
+    )
+    _, env_wh_key = resolve_grok_webhook_config(env_file)
+    resolved_grok_wh_key = grok_webhook_key if grok_webhook_key is not None else env_wh_key
+    grok_unauth_limiter = SlidingWindowRateLimiter(max_requests=grok_unauth_rate_limit_per_min, window_s=60.0)
+    grok_auth_limiter = SlidingWindowRateLimiter(max_requests=grok_rate_limit_per_min, window_s=60.0)
+    grok_body_sem = threading.BoundedSemaphore(max(1, int(grok_max_concurrent_reads)))
     from approval_hub import resolve_wechat_sender_device
     resolved_poki = poki_device if poki_device is not None else (resolve_wechat_sender_device(None, env_file) or "")
 
@@ -527,7 +556,7 @@ def create_hub_server(
             return notifier_factory()
         return HubNotifier(env_file=env_file)
 
-    class Handler(http.server.BaseHTTPRequestHandler):
+    class Handler(HeaderDeadlineHTTPRequestHandler):
         def log_message(self, *args: Any) -> None:
             pass
 
@@ -848,9 +877,28 @@ def create_hub_server(
                 finally:
                     store.close()
 
+            if parsed.path == "/v1/grok/decision":
+                code, res = read_and_handle_grok_http_post(
+                    self,
+                    db_path=db_path,
+                    secret=grok_secret,
+                    hub_token=secret,
+                    webhook_key=resolved_grok_wh_key,
+                    unauth_limiter=grok_unauth_limiter,
+                    auth_limiter=grok_auth_limiter,
+                    read_timeout_s=grok_read_timeout_s,
+                    body_read_sem=grok_body_sem,
+                )
+                return self._send_json(code, res)
+
             return self._send_json(404, {"error": "not_found"})
 
-    return http.server.ThreadingHTTPServer((host, int(port)), Handler)
+    return BoundedThreadingHTTPServer(
+        (host, int(port)),
+        Handler,
+        max_workers=max_workers,
+        header_timeout_s=header_timeout_s,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

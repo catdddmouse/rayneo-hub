@@ -16,7 +16,7 @@ from typing import Any
 DEFAULT_EVENTS_LOG = Path.home() / ".local" / "share" / "rayneo-hub" / "logs" / "hub-events.jsonl"
 
 _SECRET_PAT = re.compile(
-    r"(?i)(?:\bsk-[A-Za-z0-9_-]{10,}|\bavs_[A-Za-z0-9_-]{8,}|\bgh[pousr]_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9_./+-]{10,})"
+    r"(?i)(?:(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{10,}|avs_[A-Za-z0-9_-]{8,}|gcb_[A-Za-z0-9_-]{10,}|gas_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{16,})|Bearer\s+[A-Za-z0-9_./+-]{10,})"
 )
 
 
